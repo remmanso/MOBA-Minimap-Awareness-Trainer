@@ -16,7 +16,7 @@ VALID_SOUND_COOLDOWN_SECONDS_RANGE: Tuple[float, float] = (0.0, 60.0)
 GAZE_TOLERANCE_PERCENT_RANGE: Tuple[float, float] = (0.0, 100.0)
 VOLUME_PERCENT_RANGE: Tuple[int, int] = (0, 99)
 
-Region = Tuple[int, int, int, int]  # x, y, width, height in pixels of the minimap setup overlay
+Region = Tuple[int, int, int, int]  # x, y, width, height in pixels
 
 
 class Settings(NamedTuple):
@@ -35,6 +35,8 @@ class Settings(NamedTuple):
     volume_percent: int = 50
     # Description of the audio output device. Empty means the system's default device
     audio_output: str = ""
+    # Where the report window was last shown. None places it next to the main window
+    report_window_geometry: Optional[Region] = None
 
 
 def _number(value_range: Tuple[float, float], integer: bool = False) -> Callable[[Any], float]:
@@ -87,6 +89,7 @@ _PARSERS: Dict[str, Callable[[Any], Any]] = {
     "gaze_tolerance_percent": _number(GAZE_TOLERANCE_PERCENT_RANGE),
     "volume_percent": _number(VOLUME_PERCENT_RANGE, integer=True),
     "audio_output": _text,
+    "report_window_geometry": _region,
 }
 assert list(_PARSERS) == list(Settings._fields), "Every setting needs a parser"
 

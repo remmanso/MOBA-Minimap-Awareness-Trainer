@@ -38,6 +38,13 @@ Assuming you are using Eyeware Beam as an eye tracker (see previous section), th
 ![image](https://user-images.githubusercontent.com/35032606/173070003-d13b0154-f393-4d19-9d38-bb264fbe481e.png)
 
 6.  Click on Start. If the eye tracker stops responding while the trainer runs, the trainer stops and warns you with a sound and a message
+7.  The trainer only runs while League of Legends is in a game: until then it stays paused, and it pauses again when the game ends.
+    Each game is recorded, and when it ends a report opens with one line per game: your glances (valids), missed alarms, and three measures, each compared with your previous game and with your average:
+    - the average time between two glances (lower is better);
+    - the missed alarms per 10 minutes (lower is better);
+    - the share of glances among glances and missed alarms (higher is better).
+
+    Green means better and red worse; a star marks a personal best. The chart below the table shows the glances and missed alarms of the selected game, minute by minute. The _Report_ button opens the report at any time, and the main window shows a line about the current or the last game. Games where the trainer ran less than a minute are listed but not compared.
 
 # How to develop and set it up? ###
 
@@ -98,8 +105,13 @@ rewrites the file and lists what it repaired. Out of range numbers are clamped t
 | `gaze_tolerance_percent` | Extra margin around the minimap, as a percentage of the screen width (0 to 100) | `10.0` |
 | `volume_percent` | Volume of the alarm and valid sounds (0 to 99) | `50` |
 | `audio_output` | Name of the audio device for the sounds, or `""` for the system default | `""` |
+| `report_window_geometry` | Where the report window was last shown, `[x, y, width, height]` in pixels, or `null` to show it next to the main window | `null` |
 
 The defaults are in `settings.py`.
+
+## Sessions
+
+The games are recorded in `sessions.db`, next to `settings.json`. It is an SQLite database, written as each glance or missed alarm happens, so that a crash loses almost nothing. A copy is saved to `sessions.db.bak` at each launch. If the file is damaged, the app moves it aside as `sessions.db.damaged-<date>`, starts a new one and tells you.
 
 ### Credits
 

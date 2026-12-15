@@ -9,6 +9,9 @@ from overlay import MinimapSetupOverlay, MinimapHighlightOverlay
 from audio_output_selector import AudioOutputSelector
 from screen_coordinates import native_to_logical
 from toast import Toast
+from game_watcher import GameWatcher
+from report_window import ReportWindow, PERSONAL_BEST_MARK, comparison_color
+from sessions import METRICS, MISSED, VALID, Session, SessionRecorder, SessionStore, compare, open_session_store
 from settings import (
     ALARM_TIMEOUT_SECONDS_RANGE,
     GAZE_TOLERANCE_PERCENT_RANGE,
@@ -25,11 +28,16 @@ from eyeware import beam_eye_tracker
 # Built-in libs
 import sys
 import os
+import sqlite3
 from enum import Enum
-from typing import Any, Callable, NoReturn, Optional
+from typing import Any, Callable, List, NoReturn, Optional
 
 MAIN_PATH = os.path.abspath(os.path.dirname(__file__))
 SETTINGS_PATH = os.path.join(MAIN_PATH, "settings.json")
+SESSIONS_PATH = os.path.join(MAIN_PATH, "sessions.db")
+
+# The trainer runs only while one of these games runs. A game selector is on the roadmap
+TRACKED_GAMES = ("League of Legends.exe",)
 
 # Beam takes about 30 seconds to start tracking after a launch request
 TRACKER_START_TIMEOUT_MS = 120_000
@@ -41,6 +49,8 @@ class TrainerState(Enum):
     IDLE = "idle"
     # Start was pressed while the eye tracker was not running: the trainer starts once it connects
     WAITING_FOR_TRACKER = "waiting for tracker"
+    # Started, but paused while no tracked game runs
+    WAITING_FOR_GAME = "waiting for game"
     RUNNING = "running"
 
 
@@ -55,6 +65,10 @@ class MainWindow(QtWidgets.QMainWindow):
     _volume_slider: QtWidgets.QSlider
     _audio_output_selector: AudioOutputSelector
     _connected_label: QtWidgets.QLabel
+    _session_label: QtWidgets.QLabel
+    _report_button: QtWidgets.QPushButton
+    _report_window: ReportWindow
+    _report_window_placed: bool = False
     _toast: Toast
     _tracker_alert: QtWidgets.QMessageBox
     _show_alarm_overlay_check: QtWidgets.QCheckBox
@@ -81,6 +95,13 @@ class MainWindow(QtWidgets.QMainWindow):
     _launch_request_clock: QtCore.QElapsedTimer
     _tracker_start_timeout: QtCore.QTimer
     _tracker_wait_ticker: QtCore.QTimer
+    # Games and their sessions
+    _game_watcher: GameWatcher
+    _session_store: SessionStore
+    _session_recorder: SessionRecorder
+    # Every recorded session, oldest first, reloaded when a game ends
+    _sessions: List[Session]
+    _session_label_timer: QtCore.QTimer
     # Settings, saved shortly after each change
     _settings: Settings
     _settings_path: str
@@ -95,6 +116,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings_path: str,
         tracker: beam_eye_tracker.API,
         create_tracker: Callable[[], beam_eye_tracker.API],
+        session_store: SessionStore,
     ) -> None:
         """
         create_tracker makes a new connection to replace the tracker before asking Beam to start
@@ -106,6 +128,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._init_minimap_alarm()
         self._init_eye_tracking(tracker, create_tracker)
         self._init_settings_saving(settings, settings_path)
+        self._init_sessions(session_store)
 
     def _init_user_interface(self, settings: Settings) -> None:
         """
@@ -124,6 +147,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._minimap_highlight_overlay = MinimapHighlightOverlay(self)
 
         self._connected_label = QtWidgets.QLabel()
+        self._session_label = QtWidgets.QLabel()
+        self._session_label.setTextFormat(QtCore.Qt.RichText)
+        self._report_button = QtWidgets.QPushButton("Report", self)
+        self._report_button.clicked.connect(self._showReport)
 
         minimap_settings_box: QtWidgets.QGroupBox = QtWidgets.QGroupBox("Minimap settings", self)
         self._minimap_tolerance_spinbox = QtWidgets.QDoubleSpinBox(minimap_settings_box)
@@ -182,8 +209,12 @@ class MainWindow(QtWidgets.QMainWindow):
         main_layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
         main_layout.addWidget(minimap_settings_box)
         main_layout.addWidget(time_box)
-        main_layout.addWidget(self._start_stop_button)
+        buttons_layout: QtWidgets.QHBoxLayout = QtWidgets.QHBoxLayout()
+        buttons_layout.addWidget(self._start_stop_button, 1)
+        buttons_layout.addWidget(self._report_button)
+        main_layout.addLayout(buttons_layout)
         main_layout.addWidget(self._connected_label)
+        main_layout.addWidget(self._session_label)
 
         # The settings keep their natural size and stay centred when the window grows
         content: QtWidgets.QWidget = QtWidgets.QWidget(main_frame)
@@ -280,6 +311,29 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda value: self._updateSettings(valid_sound_cooldown_seconds=value)
         )
 
+    def _init_sessions(self, session_store: SessionStore) -> None:
+        """
+        Records each game played while the trainer runs, and pauses the trainer between games
+        """
+        self._session_store = session_store
+        self._session_recorder = SessionRecorder(session_store)
+        self._sessions = session_store.load_sessions()
+        self._report_window = ReportWindow(self)
+        self._report_window.geometryChanged.connect(
+            lambda geometry: self._updateSettings(report_window_geometry=geometry)
+        )
+        # The live line changes with time, not only with events
+        self._session_label_timer = QtCore.QTimer(self)
+        self._session_label_timer.setInterval(1000)
+        self._session_label_timer.timeout.connect(self._updateSessionLabel)
+        self._session_label_timer.start()
+        self._game_watcher = GameWatcher(TRACKED_GAMES, self)
+        self._game_watcher.gameStarted.connect(self._onGameStarted)
+        self._game_watcher.gameEnded.connect(self._onGameEnded)
+        # A game that already runs is found now rather than at the first poll
+        self._game_watcher.poll()
+        self._updateSessionLabel()
+
     def _updateSettings(self, **changes: Any) -> None:
         self._settings = self._settings._replace(**changes)
         self._save_settings_timer.start()
@@ -291,6 +345,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("Could not save the settings: {}".format(error.strerror), 10000)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        # The game may go on, but its session ends with the app
+        self._session_recorder.game_ended()
+        self._session_store.close()
         if self._save_settings_timer.isActive():
             self._save_settings_timer.stop()
             self.saveSettings()
@@ -304,7 +361,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._setReceptionStatus(self._tracker.get_tracking_data_reception_status())
         if self._isTrackerAvailable():
             if self._state is TrainerState.WAITING_FOR_TRACKER:
-                self._setState(TrainerState.RUNNING)
+                self._setState(self._activeState())
             # A 0 ms timeout polls without blocking. The timestamp is updated in place when new data arrives
             if not self._tracker.wait_for_new_tracking_state_set(self._last_tracking_update, 0):
                 if (
@@ -336,7 +393,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     if gaze_on_minimap:
                         self._restart_timer()
                         if not self._gaze_on_minimap:
-                            self._playValidSound()
+                            self._onGlance()
                     self._gaze_on_minimap = gaze_on_minimap
                 return
         elif self._state is TrainerState.RUNNING:
@@ -362,16 +419,21 @@ class MainWindow(QtWidgets.QMainWindow):
         Starts the trainer, or launches the eye tracker first if it is not running; stops or cancels otherwise
         """
         if self._state is TrainerState.IDLE:
-            self._setState(
-                TrainerState.RUNNING if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER
-            )
+            self._setState(self._activeState() if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER)
         else:
             self._setState(TrainerState.IDLE)
+
+    def _activeState(self) -> TrainerState:
+        """
+        The state of a started trainer with a connected eye tracker
+        """
+        return TrainerState.RUNNING if self._game_watcher.runningGame() else TrainerState.WAITING_FOR_GAME
 
     def _setState(self, state: TrainerState) -> None:
         previous = self._state
         self._state = state
         running = state is TrainerState.RUNNING
+        self._session_recorder.set_running(running)
         # Drawing the minimap box covers the screen, so it waits until the trainer stops
         self._capture_minimap_button.setEnabled(not running)
         if state is not TrainerState.WAITING_FOR_TRACKER:
@@ -389,6 +451,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._minimap_highlight_overlay.hide()
         if state is TrainerState.IDLE:
             self._start_stop_button.setText("Start")
+        elif state is TrainerState.WAITING_FOR_GAME:
+            self._start_stop_button.setText("Stop (paused until {} runs)".format(self._gameName(TRACKED_GAMES[0])))
         elif previous is not TrainerState.WAITING_FOR_TRACKER:
             self._waitForTracker()
 
@@ -506,10 +570,78 @@ class MainWindow(QtWidgets.QMainWindow):
         self._valid_sound.stop()
         self._valid_sound.play()
 
+    def _onGlance(self) -> None:
+        """
+        Called when the gaze reaches the minimap
+        """
+        if self._state is TrainerState.RUNNING:
+            self._session_recorder.record(VALID)
+            self._updateSessionLabel()
+        self._playValidSound()
+
+    def _onGameStarted(self, game: str) -> None:
+        self._session_recorder.game_started(game)
+        if self._state is TrainerState.WAITING_FOR_GAME:
+            self._setState(TrainerState.RUNNING if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER)
+        self._updateSessionLabel()
+
+    def _onGameEnded(self, game: str) -> None:
+        session_id = self._session_recorder.game_ended()
+        if session_id is not None:
+            self._sessions = self._session_store.load_sessions()
+        if self._state is TrainerState.RUNNING:
+            self._setState(TrainerState.WAITING_FOR_GAME)
+        self._updateSessionLabel()
+        if session_id is not None:
+            self._showReport()
+
+    def _showReport(self) -> None:
+        if not self._report_window_placed:
+            self._report_window.restorePosition(self._settings.report_window_geometry, self)
+            self._report_window_placed = True
+        self._report_window.setSessions(self._sessions)
+        self._report_window.showAndRaise()
+
+    @staticmethod
+    def _gameName(executable: str) -> str:
+        return os.path.splitext(executable)[0]
+
+    def _updateSessionLabel(self) -> None:
+        """
+        One line about the current game, or about the last game between games
+        """
+        metric = METRICS[0]
+        if self._session_recorder.in_game and self._state is not TrainerState.IDLE:
+            valids, missed, active_seconds = self._session_recorder.live_counts()
+            text = "This game: {} glances, {} missed".format(valids, missed)
+            if valids:
+                text += ", {} between glances".format(metric.format(active_seconds / valids))
+            self._session_label.setText(text)
+            return
+        if not self._sessions:
+            self._session_label.setText("No game recorded yet")
+            return
+        comparison = compare(self._sessions, metric)[-1]
+        if comparison.value is None:
+            self._session_label.setText("Last game: no glance recorded")
+            return
+        text = "Last game: {} between glances".format(metric.format(comparison.value))
+        if comparison.vs_previous is not None:
+            color = comparison_color(metric, comparison.vs_previous)
+            difference = "{} vs previous".format(metric.format_difference(comparison.vs_previous))
+            text += ", " + (
+                '<span style="color:{}">{}</span>'.format(color.name(), difference) if color else difference
+            )
+        if comparison.personal_best:
+            text += PERSONAL_BEST_MARK
+        self._session_label.setText(text)
+
     def _onAlarmTriggered(self) -> None:
         """
         Called when the alarm goes off, i.e, when the player hasn't seen the minimap for longer than the timer
         """
+        self._session_recorder.record(MISSED)
+        self._updateSessionLabel()
         if self._show_alarm_overlay_check.isChecked():
             self._minimap_highlight_overlay.setGeometry(self._minimap_setup_overlay.getMinimapRegion())
             self._minimap_highlight_overlay.showAndRestart()
@@ -541,7 +673,11 @@ if __name__ == "__main__":
     except RuntimeError as error:
         exit_with_error("Could not start the Beam eye tracker client:\n{}".format(error))
     settings, problems = load_settings(SETTINGS_PATH)
-    window = MainWindow(settings, SETTINGS_PATH, tracker, create_tracker)
+    try:
+        session_store, sessions_problem = open_session_store(SESSIONS_PATH)
+    except (OSError, sqlite3.Error) as error:
+        exit_with_error("Could not open the sessions file {}:\n{}".format(SESSIONS_PATH, error))
+    window = MainWindow(settings, SETTINGS_PATH, tracker, create_tracker, session_store)
     window.show()
     if problems:
         # Rewriting the file now keeps the same problems from being reported at every launch
@@ -553,4 +689,6 @@ if __name__ == "__main__":
                 SETTINGS_PATH, "\n".join(problems)
             ),
         )
+    if sessions_problem:
+        QtWidgets.QMessageBox.warning(window, "Minimap trainer", sessions_problem)
     sys.exit(app.exec())
