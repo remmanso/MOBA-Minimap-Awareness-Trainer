@@ -18,6 +18,8 @@ PERSONAL_BEST_MARK = " ★"
 _DEFAULT_SIZE = QtCore.QSize(1100, 620)
 # Only every few minutes is labelled on the chart, so that long games stay readable
 _MINUTE_LABEL_STEP = 5
+# Share of a minute's width taken by its two bars, which touch each other
+_BAR_WIDTH = 0.45
 
 
 def format_duration(seconds: float) -> str:
@@ -32,6 +34,41 @@ def comparison_color(metric: Metric, difference: Optional[float]) -> Optional[Qt
     if difference is None or improvement(metric, difference) == 0:
         return None
     return GOOD_COLOR if improvement(metric, difference) > 0 else BAD_COLOR
+
+
+class _SelectedRowDelegate(QtWidgets.QStyledItemDelegate):
+    """
+    Paints the selected row as a plain band, keeping each cell's own text colour, which the style would
+    replace with its selected text colour
+    """
+
+    def __init__(self, band: QtGui.QColor, parent: QtCore.QObject) -> None:
+        super().__init__(parent)
+        self._band = band
+
+    def paint(self, painter: QtGui.QPainter, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex) -> None:
+        if option.state & QtWidgets.QStyle.State_Selected:
+            painter.fillRect(option.rect, self._band)
+            option = QtWidgets.QStyleOptionViewItem(option)
+            option.state &= ~(QtWidgets.QStyle.State_Selected | QtWidgets.QStyle.State_HasFocus)
+        super().paint(painter, option, index)
+
+
+class _NoRowPanelStyle(QtWidgets.QProxyStyle):
+    """
+    The application's style without the row panel drawn under each cell, where the Windows 11 style puts
+    a selection marker in front of every cell of the selected row
+    """
+
+    def drawPrimitive(
+        self,
+        element: QtWidgets.QStyle.PrimitiveElement,
+        option: QtWidgets.QStyleOption,
+        painter: QtGui.QPainter,
+        widget: QtWidgets.QWidget = None,
+    ) -> None:
+        if element != QtWidgets.QStyle.PE_PanelItemViewRow:
+            super().drawPrimitive(element, option, painter, widget)
 
 
 class ReportWindow(QtWidgets.QWidget):
@@ -61,6 +98,13 @@ class ReportWindow(QtWidgets.QWidget):
         self._table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self._table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         self._table.itemSelectionChanged.connect(self._showSelectedDistribution)
+        self._table.viewport().setCursor(QtCore.Qt.PointingHandCursor)
+        band = QtGui.QColor(self.palette().color(QtGui.QPalette.Highlight))
+        band.setAlpha(110)
+        self._table.setItemDelegate(_SelectedRowDelegate(band, self._table))
+        row_style = _NoRowPanelStyle()
+        row_style.setParent(self._table)
+        self._table.setStyle(row_style)
 
         self._chart = QtCharts.QChart()
         self._chart.legend().setAlignment(QtCore.Qt.AlignBottom)
@@ -113,6 +157,8 @@ class ReportWindow(QtWidgets.QWidget):
         self.move(frame.topLeft())
 
     def showAndRaise(self) -> None:
+        # Restores a minimized window, keeping it maximized if it was
+        self.setWindowState(self.windowState() & ~QtCore.Qt.WindowMinimized)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -139,8 +185,9 @@ class ReportWindow(QtWidgets.QWidget):
         ]
         for metric, comparison in zip(METRICS, comparisons):
             value = "-" if comparison.value is None else metric.format(comparison.value)
+            # Coloured against the average of the earlier games, so the first game has no colour
             cells.append((value + (PERSONAL_BEST_MARK if comparison.personal_best else ""),
-                          GOOD_COLOR if comparison.personal_best else None))
+                          comparison_color(metric, comparison.vs_mean)))
             for difference in (comparison.vs_previous, comparison.vs_mean):
                 text = "-" if difference is None else metric.format_difference(difference)
                 cells.append((text, comparison_color(metric, difference)))
@@ -170,6 +217,10 @@ class ReportWindow(QtWidgets.QWidget):
         last_event = max(session.valid_times + session.missed_times, default=0.0)
         minutes = int(last_event // 60) + 1
         series = QtCharts.QBarSeries()
+        series.setBarWidth(_BAR_WIDTH)
+        series.setLabelsVisible(True)
+        series.setLabelsPosition(QtCharts.QAbstractBarSeries.LabelsOutsideEnd)
+        series.setLabelsFormat("@value")
         for title, times, color in (
             ("Valids", session.valid_times, GOOD_COLOR),
             ("Missed", session.missed_times, BAD_COLOR),
@@ -181,6 +232,7 @@ class ReportWindow(QtWidgets.QWidget):
             bar_set.append(counts)
             bar_set.setColor(color)
             bar_set.setBorderColor(color)
+            bar_set.setLabelColor(self.palette().color(QtGui.QPalette.WindowText))
             series.append(bar_set)
         self._chart.addSeries(series)
 
@@ -190,14 +242,15 @@ class ReportWindow(QtWidgets.QWidget):
             [str(minute) if minute % _MINUTE_LABEL_STEP == 0 else " " * (minute + 1) for minute in range(minutes)]
         )
         minute_axis.setTitleText("Minute of the game")
+        minute_axis.setGridLineVisible(False)
         self._chart.addAxis(minute_axis, QtCore.Qt.AlignBottom)
         series.attachAxis(minute_axis)
 
         highest = max((bar_set.at(index) for bar_set in series.barSets() for index in range(minutes)), default=0)
-        # Ticks on whole counts only, about five of them
+        # Ticks on whole counts only, about five of them, with room for the counts above the bars
         step = max(1, math.ceil(highest / 5))
         count_axis = QtCharts.QValueAxis()
-        count_axis.setRange(0, max(1, math.ceil(highest / step)) * step)
+        count_axis.setRange(0, max(1, math.ceil((highest + 1) / step)) * step)
         count_axis.setLabelFormat("%d")
         count_axis.setTickType(QtCharts.QValueAxis.TicksDynamic)
         count_axis.setTickAnchor(0)
