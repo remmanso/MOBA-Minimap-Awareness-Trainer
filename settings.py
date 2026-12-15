@@ -26,13 +26,13 @@ class Settings(NamedTuple):
     # Size of the default minimap box, used while the user has not drawn one
     minimap_size_as_screen_width_ratio: float = 0.15
     minimap_region: Optional[Region] = None
-    alarm_timeout_seconds: float = 3.0
+    alarm_timeout_seconds: float = 5.0
     visual_alarm_enabled: bool = True
     # Sound played when the gaze reaches the minimap, at most once per cooldown
     valid_sound_enabled: bool = True
-    valid_sound_cooldown_seconds: float = 1.0
+    valid_sound_cooldown_seconds: float = 1.5
     gaze_tolerance_percent: float = 10.0
-    volume_percent: int = 50
+    volume_percent: int = 25
     # Description of the audio output device. Empty means the system's default device
     audio_output: str = ""
     # Where the report window was last shown. None places it next to the main window

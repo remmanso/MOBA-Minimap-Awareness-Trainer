@@ -98,12 +98,12 @@ rewrites the file and lists what it repaired. Out of range numbers are clamped t
 |-----|---------|---------|
 | `minimap_size_as_screen_width_ratio` | Size of the default minimap box, as a ratio of the screen width (0.01 to 1) | `0.15` |
 | `minimap_region` | Minimap box drawn by the user, `[x, y, width, height]` in pixels, or `null` for the default box | `null` |
-| `alarm_timeout_seconds` | Time without looking at the minimap before the alarm goes off (0.5 to 60) | `3.0` |
+| `alarm_timeout_seconds` | Time without looking at the minimap before the alarm goes off (0.5 to 60) | `5.0` |
 | `visual_alarm_enabled` | Whether the minimap flashes red when the alarm goes off | `true` |
 | `valid_sound_enabled` | Whether a sound plays each time the gaze reaches the minimap | `true` |
-| `valid_sound_cooldown_seconds` | Shortest time between two valid sounds (0 to 60) | `1.0` |
+| `valid_sound_cooldown_seconds` | Shortest time between two valid sounds (0 to 60) | `1.5` |
 | `gaze_tolerance_percent` | Extra margin around the minimap, as a percentage of the screen width (0 to 100) | `10.0` |
-| `volume_percent` | Volume of the alarm and valid sounds (0 to 99) | `50` |
+| `volume_percent` | Volume of the alarm and valid sounds (0 to 99) | `25` |
 | `audio_output` | Name of the audio device for the sounds, or `""` for the system default | `""` |
 | `report_window_geometry` | Where the report window was last shown, `[x, y, width, height]` in pixels, or `null` to show it next to the main window | `null` |
 
