@@ -68,8 +68,6 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.setWindowTitle("Minimap trainer")
 
-        self.setMinimumWidth(400)
-
         self._init_user_interface(settings)
         self._init_minimap_alarm()
         self._init_eye_tracking(tracker)
@@ -153,7 +151,14 @@ class MainWindow(QtWidgets.QMainWindow):
         main_layout.addWidget(self._start_stop_button)
         main_layout.addWidget(self._connected_label)
 
-        main_frame.setLayout(main_layout)
+        # The settings keep their natural size and stay centred when the window grows
+        content: QtWidgets.QWidget = QtWidgets.QWidget(main_frame)
+        content.setMinimumWidth(400)
+        content.setLayout(main_layout)
+        centering_layout: QtWidgets.QGridLayout = QtWidgets.QGridLayout()
+        centering_layout.setContentsMargins(0, 0, 0, 0)
+        centering_layout.addWidget(content, 0, 0, QtCore.Qt.AlignCenter)
+        main_frame.setLayout(centering_layout)
 
         self.setCentralWidget(main_frame)
 

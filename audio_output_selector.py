@@ -20,6 +20,10 @@ class AudioOutputSelector(QtWidgets.QComboBox):
         Selects the device with the given description if it is plugged in, else the default device
         """
         super().__init__(parent)
+        # Device names can be long: sizing the box to them would widen the whole window
+        self.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(36)
+        self.currentTextChanged.connect(self.setToolTip)
         preferred = next(
             (
                 device
@@ -42,6 +46,8 @@ class AudioOutputSelector(QtWidgets.QComboBox):
         if previous is not None and current is not None and current.id() != previous.id():
             # The selected device was unplugged: switch to the default one
             self.deviceSelected.emit(current)
+        # The open list shows the full names, even where the box cuts them short
+        self.view().setMinimumWidth(self.view().sizeHintForColumn(0) + self.view().verticalScrollBar().sizeHint().width())
         super().showPopup()
 
     def _refresh(self, selected: Optional[QtMultimedia.QAudioDevice]) -> None:
