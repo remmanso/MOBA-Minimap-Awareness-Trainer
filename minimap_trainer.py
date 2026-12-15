@@ -11,6 +11,7 @@ from screen_coordinates import native_to_logical
 from settings import (
     ALARM_TIMEOUT_SECONDS_RANGE,
     GAZE_TOLERANCE_PERCENT_RANGE,
+    VALID_SOUND_COOLDOWN_SECONDS_RANGE,
     VOLUME_PERCENT_RANGE,
     Settings,
     load_settings,
@@ -41,10 +42,15 @@ class MainWindow(QtWidgets.QMainWindow):
     _audio_output_selector: AudioOutputSelector
     _connected_label: QtWidgets.QLabel
     _show_alarm_overlay_check: QtWidgets.QCheckBox
+    _valid_sound_check: QtWidgets.QCheckBox
+    _valid_sound_cooldown_input: QtWidgets.QDoubleSpinBox
     # Alarm and audio feedback
     _alarm_timer: QtCore.QTimer
     _media_player: QtMultimedia.QMediaPlayer
     _audio_output: QtMultimedia.QAudioOutput
+    # A short WAV sound effect starts with less delay than a media player
+    _valid_sound: QtMultimedia.QSoundEffect
+    _valid_sound_clock: QtCore.QElapsedTimer
     # Eye tracking
     _tracker: beam_eye_tracker.API
     _tracker_polling: QtCore.QTimer
@@ -116,6 +122,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_alarm_overlay_check = QtWidgets.QCheckBox(self)
         self._show_alarm_overlay_check.setChecked(settings.visual_alarm_enabled)
 
+        self._valid_sound_check = QtWidgets.QCheckBox(time_box)
+        self._valid_sound_check.setChecked(settings.valid_sound_enabled)
+        self._valid_sound_cooldown_input = QtWidgets.QDoubleSpinBox(time_box)
+        self._valid_sound_cooldown_input.setRange(*VALID_SOUND_COOLDOWN_SECONDS_RANGE)
+        self._valid_sound_cooldown_input.setSingleStep(0.1)
+        self._valid_sound_cooldown_input.setValue(settings.valid_sound_cooldown_seconds)
+        self._valid_sound_cooldown_input.setToolTip("Shortest time between two valid sounds")
+        self._valid_sound_cooldown_input.setEnabled(settings.valid_sound_enabled)
+        self._valid_sound_check.toggled.connect(self._valid_sound_cooldown_input.setEnabled)
+
         time_layout: QtWidgets.QGridLayout = QtWidgets.QGridLayout()
         time_layout.addWidget(QtWidgets.QLabel("Alarm timeout (seconds) ", time_box), 0, 0)
         time_layout.addWidget(self._alarm_time_input, 0, 1)
@@ -125,6 +141,10 @@ class MainWindow(QtWidgets.QMainWindow):
         time_layout.addWidget(self._audio_output_selector, 2, 1)
         time_layout.addWidget(QtWidgets.QLabel("Visual alarm", time_box), 3, 0)
         time_layout.addWidget(self._show_alarm_overlay_check, 3, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Valid sound on minimap glance", time_box), 4, 0)
+        time_layout.addWidget(self._valid_sound_check, 4, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Valid sound cooldown (seconds)", time_box), 5, 0)
+        time_layout.addWidget(self._valid_sound_cooldown_input, 5, 1)
         time_box.setLayout(time_layout)
 
         main_layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
@@ -146,6 +166,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._media_player.setAudioOutput(self._audio_output)
         self._media_player.setLoops(-1)
         self._media_player.setSource(QtCore.QUrl.fromLocalFile(os.path.join(MAIN_PATH, "alarm.mp3")))
+        self._valid_sound = QtMultimedia.QSoundEffect(self)
+        self._valid_sound.setSource(QtCore.QUrl.fromLocalFile(os.path.join(MAIN_PATH, "valid.wav")))
+        self._valid_sound_clock = QtCore.QElapsedTimer()
         self._onVolumeChanged(self._volume_slider.value())
         selected_device = self._audio_output_selector.currentDevice()
         if selected_device is not None:
@@ -190,6 +213,10 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._show_alarm_overlay_check.toggled.connect(
             lambda checked: self._updateSettings(visual_alarm_enabled=checked)
+        )
+        self._valid_sound_check.toggled.connect(lambda checked: self._updateSettings(valid_sound_enabled=checked))
+        self._valid_sound_cooldown_input.valueChanged.connect(
+            lambda value: self._updateSettings(valid_sound_cooldown_seconds=value)
         )
 
     def _updateSettings(self, **changes: Any) -> None:
@@ -239,12 +266,17 @@ class MainWindow(QtWidgets.QMainWindow):
                     )
                     if gaze_on_minimap:
                         self._restart_timer()
+                        if not self._gaze_on_minimap:
+                            self._playValidSound()
+                    self._gaze_on_minimap = gaze_on_minimap
                 return
         else:
             self._connected_label.setText("Disconnected from eye tracker...")
         # We restart the timer if the app is disconnected or the user is not being tracked. Otherwise, it
         # can be a bit annoying
         self._restart_timer()
+        # The next glance at the minimap after tracking resumes counts as a new one
+        self._gaze_on_minimap = False
 
     def _onMinimapSetupOverlayClicked(self) -> None:
         """
@@ -278,9 +310,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _onVolumeChanged(self, value: int) -> None:
         self._audio_output.setVolume(value/100)
+        self._valid_sound.setVolume(value/100)
 
     def _onAudioOutputSelected(self, device: QtMultimedia.QAudioDevice) -> None:
         self._audio_output.setDevice(device)
+        self._valid_sound.setAudioDevice(device)
 
     def _restart_timer(self) -> None:
         """
@@ -290,6 +324,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self._alarm_timer.start(self._alarm_time_input.value() * 1000)
             self._media_player.stop()
             self._minimap_highlight_overlay.hide()
+
+    def _playValidSound(self) -> None:
+        """
+        Rewards a glance at the minimap, unless the last reward is more recent than the cooldown
+        """
+        if not (self._running and self._valid_sound_check.isChecked()):
+            return
+        cooldown_ms = self._valid_sound_cooldown_input.value() * 1000
+        if self._valid_sound_clock.isValid() and self._valid_sound_clock.elapsed() < cooldown_ms:
+            return
+        self._valid_sound_clock.start()
+        self._valid_sound.stop()
+        self._valid_sound.play()
 
     def _onAlarmTriggered(self) -> None:
         """

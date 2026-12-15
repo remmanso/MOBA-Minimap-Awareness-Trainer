@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 # Ranges accepted for each setting, shared with the user interface
 MINIMAP_SIZE_RATIO_RANGE: Tuple[float, float] = (0.01, 1.0)
 ALARM_TIMEOUT_SECONDS_RANGE: Tuple[float, float] = (0.5, 60.0)
+VALID_SOUND_COOLDOWN_SECONDS_RANGE: Tuple[float, float] = (0.0, 60.0)
 GAZE_TOLERANCE_PERCENT_RANGE: Tuple[float, float] = (0.0, 100.0)
 VOLUME_PERCENT_RANGE: Tuple[int, int] = (0, 99)
 
@@ -27,6 +28,9 @@ class Settings(NamedTuple):
     minimap_region: Optional[Region] = None
     alarm_timeout_seconds: float = 3.0
     visual_alarm_enabled: bool = True
+    # Sound played when the gaze reaches the minimap, at most once per cooldown
+    valid_sound_enabled: bool = True
+    valid_sound_cooldown_seconds: float = 1.0
     gaze_tolerance_percent: float = 10.0
     volume_percent: int = 50
     # Description of the audio output device. Empty means the system's default device
@@ -78,6 +82,8 @@ _PARSERS: Dict[str, Callable[[Any], Any]] = {
     "minimap_region": _region,
     "alarm_timeout_seconds": _number(ALARM_TIMEOUT_SECONDS_RANGE),
     "visual_alarm_enabled": _boolean,
+    "valid_sound_enabled": _boolean,
+    "valid_sound_cooldown_seconds": _number(VALID_SOUND_COOLDOWN_SECONDS_RANGE),
     "gaze_tolerance_percent": _number(GAZE_TOLERANCE_PERCENT_RANGE),
     "volume_percent": _number(VOLUME_PERCENT_RANGE, integer=True),
     "audio_output": _text,
