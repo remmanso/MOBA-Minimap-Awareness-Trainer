@@ -8,6 +8,7 @@ from PySide6 import QtWidgets, QtCore, QtGui, QtMultimedia
 from overlay import MinimapSetupOverlay, MinimapHighlightOverlay
 from audio_output_selector import AudioOutputSelector
 from screen_coordinates import native_to_logical
+from toast import Toast
 from settings import (
     ALARM_TIMEOUT_SECONDS_RANGE,
     GAZE_TOLERANCE_PERCENT_RANGE,
@@ -24,10 +25,23 @@ from eyeware import beam_eye_tracker
 # Built-in libs
 import sys
 import os
-from typing import Any, NoReturn
+from enum import Enum
+from typing import Any, Callable, NoReturn, Optional
 
 MAIN_PATH = os.path.abspath(os.path.dirname(__file__))
 SETTINGS_PATH = os.path.join(MAIN_PATH, "settings.json")
+
+# Beam takes about 30 seconds to start tracking after a launch request
+TRACKER_START_TIMEOUT_MS = 120_000
+# Beam sends data even when it cannot see the user, so a silence this long means it stopped responding
+TRACKER_SILENCE_TIMEOUT_MS = 3_000
+
+
+class TrainerState(Enum):
+    IDLE = "idle"
+    # Start was pressed while the eye tracker was not running: the trainer starts once it connects
+    WAITING_FOR_TRACKER = "waiting for tracker"
+    RUNNING = "running"
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -41,6 +55,8 @@ class MainWindow(QtWidgets.QMainWindow):
     _volume_slider: QtWidgets.QSlider
     _audio_output_selector: AudioOutputSelector
     _connected_label: QtWidgets.QLabel
+    _toast: Toast
+    _tracker_alert: QtWidgets.QMessageBox
     _show_alarm_overlay_check: QtWidgets.QCheckBox
     _valid_sound_check: QtWidgets.QCheckBox
     _valid_sound_cooldown_input: QtWidgets.QDoubleSpinBox
@@ -53,24 +69,42 @@ class MainWindow(QtWidgets.QMainWindow):
     _valid_sound_clock: QtCore.QElapsedTimer
     # Eye tracking
     _tracker: beam_eye_tracker.API
+    _create_tracker: Callable[[], beam_eye_tracker.API]
     _tracker_polling: QtCore.QTimer
     _last_tracking_update: beam_eye_tracker.Timestamp
     _gaze_on_minimap: bool = False
+    # None until the first poll, so that the first status is always shown
+    _reception_status: Optional[beam_eye_tracker.TrackingDataReceptionStatus] = None
+    # Time since the tracker last sent data, to notice when it stops responding
+    _last_data_clock: QtCore.QElapsedTimer
+    # A second launch request while Beam starts makes it slower, so they are spaced by the start timeout
+    _launch_request_clock: QtCore.QElapsedTimer
+    _tracker_start_timeout: QtCore.QTimer
+    _tracker_wait_ticker: QtCore.QTimer
     # Settings, saved shortly after each change
     _settings: Settings
     _settings_path: str
     _save_settings_timer: QtCore.QTimer
 
     # Main state
-    _running: bool = False
+    _state: TrainerState = TrainerState.IDLE
 
-    def __init__(self, settings: Settings, settings_path: str, tracker: beam_eye_tracker.API) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        settings_path: str,
+        tracker: beam_eye_tracker.API,
+        create_tracker: Callable[[], beam_eye_tracker.API],
+    ) -> None:
+        """
+        create_tracker makes a new connection to replace the tracker before asking Beam to start
+        """
         super().__init__()
         self.setWindowTitle("Minimap trainer")
 
         self._init_user_interface(settings)
         self._init_minimap_alarm()
-        self._init_eye_tracking(tracker)
+        self._init_eye_tracking(tracker, create_tracker)
         self._init_settings_saving(settings, settings_path)
 
     def _init_user_interface(self, settings: Settings) -> None:
@@ -82,7 +116,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._capture_minimap_button.clicked.connect(self._onMinimapSetupOverlayClicked)
 
         self._start_stop_button = QtWidgets.QPushButton("Start", self)
-        self._start_stop_button.clicked.connect(self._onAlarmStartStoppedClicked)
+        self._start_stop_button.clicked.connect(self._onStartStopClicked)
 
         self._minimap_setup_overlay = MinimapSetupOverlay(
             settings.minimap_size_as_screen_width_ratio, settings.minimap_region, self
@@ -116,11 +150,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._alarm_time_input.setRange(*ALARM_TIMEOUT_SECONDS_RANGE)
         self._alarm_time_input.setSingleStep(0.1)
         self._alarm_time_input.setValue(settings.alarm_timeout_seconds)
+        self._alarm_time_input.valueChanged.connect(self._onAlarmTimeoutChanged)
 
-        self._show_alarm_overlay_check = QtWidgets.QCheckBox(self)
+        self._show_alarm_overlay_check = QtWidgets.QCheckBox("Visual alarm", time_box)
         self._show_alarm_overlay_check.setChecked(settings.visual_alarm_enabled)
+        self._show_alarm_overlay_check.toggled.connect(self._onVisualAlarmToggled)
 
-        self._valid_sound_check = QtWidgets.QCheckBox(time_box)
+        self._valid_sound_check = QtWidgets.QCheckBox("Play valid sound on glance", time_box)
         self._valid_sound_check.setChecked(settings.valid_sound_enabled)
         self._valid_sound_cooldown_input = QtWidgets.QDoubleSpinBox(time_box)
         self._valid_sound_cooldown_input.setRange(*VALID_SOUND_COOLDOWN_SECONDS_RANGE)
@@ -137,12 +173,10 @@ class MainWindow(QtWidgets.QMainWindow):
         time_layout.addWidget(self._volume_slider, 1, 1)
         time_layout.addWidget(QtWidgets.QLabel("Audio output", time_box), 2, 0)
         time_layout.addWidget(self._audio_output_selector, 2, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Visual alarm", time_box), 3, 0)
-        time_layout.addWidget(self._show_alarm_overlay_check, 3, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Valid sound on minimap glance", time_box), 4, 0)
-        time_layout.addWidget(self._valid_sound_check, 4, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Valid sound cooldown (seconds)", time_box), 5, 0)
-        time_layout.addWidget(self._valid_sound_cooldown_input, 5, 1)
+        time_layout.addWidget(self._show_alarm_overlay_check, 3, 0)
+        time_layout.addWidget(self._valid_sound_check, 3, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Valid sound cooldown (seconds)", time_box), 4, 0)
+        time_layout.addWidget(self._valid_sound_cooldown_input, 4, 1)
         time_box.setLayout(time_layout)
 
         main_layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
@@ -159,6 +193,15 @@ class MainWindow(QtWidgets.QMainWindow):
         centering_layout.setContentsMargins(0, 0, 0, 0)
         centering_layout.addWidget(content, 0, 0, QtCore.Qt.AlignCenter)
         main_frame.setLayout(centering_layout)
+        self._toast = Toast(main_frame)
+
+        self._tracker_alert = QtWidgets.QMessageBox(
+            QtWidgets.QMessageBox.Warning, "Minimap trainer", "", QtWidgets.QMessageBox.Ok, self
+        )
+        self._tracker_alert.setWindowModality(QtCore.Qt.NonModal)
+        # Above the game, but without taking its focus: a fullscreen game would be minimized
+        self._tracker_alert.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, True)
+        self._tracker_alert.setAttribute(QtCore.Qt.WA_ShowWithoutActivating, True)
 
         self.setCentralWidget(main_frame)
 
@@ -183,15 +226,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self._alarm_timer.setSingleShot(True)
         self._alarm_timer.timeout.connect(self._onAlarmTriggered)
 
-    def _init_eye_tracking(self, tracker: beam_eye_tracker.API) -> None:
+    def _init_eye_tracking(
+        self, tracker: beam_eye_tracker.API, create_tracker: Callable[[], beam_eye_tracker.API]
+    ) -> None:
         """
         Starts polling Eyeware Beam's tracking API
         """
         self._tracker = tracker
+        self._create_tracker = create_tracker
         self._last_tracking_update = beam_eye_tracker.NULL_DATA_TIMESTAMP()
         self._tracker_polling = QtCore.QTimer(self)
         self._tracker_polling.timeout.connect(self._updateTrackingData)
         self._tracker_polling.start(33)
+        self._last_data_clock = QtCore.QElapsedTimer()
+        self._launch_request_clock = QtCore.QElapsedTimer()
+        self._tracker_start_timeout = QtCore.QTimer(self)
+        self._tracker_start_timeout.setSingleShot(True)
+        self._tracker_start_timeout.setTimerType(QtCore.Qt.PreciseTimer)
+        self._tracker_start_timeout.timeout.connect(self._onTrackerStartTimeout)
+        # Updates the countdown on the button
+        self._tracker_wait_ticker = QtCore.QTimer(self)
+        self._tracker_wait_ticker.setInterval(1000)
+        self._tracker_wait_ticker.timeout.connect(self._showWaitProgress)
 
     def _init_settings_saving(self, settings: Settings, settings_path: str) -> None:
         """
@@ -245,15 +301,23 @@ class MainWindow(QtWidgets.QMainWindow):
         Fetch (periodically) tracking data, including gaze on the screen
         """
         lost = beam_eye_tracker.TrackingConfidence.LOST_TRACKING
-        receiving = (
-            self._tracker.get_tracking_data_reception_status()
-            == beam_eye_tracker.TrackingDataReceptionStatus.RECEIVING_TRACKING_DATA
-        )
-        if receiving:
-            self._connected_label.setText("Connected to eye tracker...")
+        self._setReceptionStatus(self._tracker.get_tracking_data_reception_status())
+        if self._isTrackerAvailable():
+            if self._state is TrainerState.WAITING_FOR_TRACKER:
+                self._setState(TrainerState.RUNNING)
             # A 0 ms timeout polls without blocking. The timestamp is updated in place when new data arrives
             if not self._tracker.wait_for_new_tracking_state_set(self._last_tracking_update, 0):
+                if (
+                    self._state is TrainerState.RUNNING
+                    and self._last_data_clock.elapsed() > TRACKER_SILENCE_TIMEOUT_MS
+                ):
+                    self._onTrackerUnresponsive(
+                        "The Beam Eye Tracker app sent no data for {} seconds.".format(
+                            TRACKER_SILENCE_TIMEOUT_MS // 1000
+                        )
+                    )
                 return
+            self._last_data_clock.start()
             user_state = self._tracker.get_latest_tracking_state_set().user_state()
             user_tracked = (
                 user_state.timestamp_in_seconds != beam_eye_tracker.NULL_DATA_TIMESTAMP()
@@ -275,8 +339,8 @@ class MainWindow(QtWidgets.QMainWindow):
                             self._playValidSound()
                     self._gaze_on_minimap = gaze_on_minimap
                 return
-        else:
-            self._connected_label.setText("Disconnected from eye tracker...")
+        elif self._state is TrainerState.RUNNING:
+            self._onTrackerUnresponsive("The Beam Eye Tracker app is no longer connected.")
         # We restart the timer if the app is disconnected or the user is not being tracked. Otherwise, it
         # can be a bit annoying
         self._restart_timer()
@@ -293,22 +357,112 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self._minimap_setup_overlay.hide()
 
-    def _onAlarmStartStoppedClicked(self) -> None:
+    def _onStartStopClicked(self) -> None:
         """
-        Process the user clicking on starting or stopping the gaze sensitive alarm
+        Starts the trainer, or launches the eye tracker first if it is not running; stops or cancels otherwise
         """
-        self._running = not self._running
-        self._alarm_time_input.setEnabled(not self._running)
-        self._capture_minimap_button.setEnabled(not self._running)
-        self._show_alarm_overlay_check.setEnabled(not self._running)
-        if self._running:
+        if self._state is TrainerState.IDLE:
+            self._setState(
+                TrainerState.RUNNING if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER
+            )
+        else:
+            self._setState(TrainerState.IDLE)
+
+    def _setState(self, state: TrainerState) -> None:
+        previous = self._state
+        self._state = state
+        running = state is TrainerState.RUNNING
+        # Drawing the minimap box covers the screen, so it waits until the trainer stops
+        self._capture_minimap_button.setEnabled(not running)
+        if state is not TrainerState.WAITING_FOR_TRACKER:
+            self._tracker_start_timeout.stop()
+            self._tracker_wait_ticker.stop()
+            # The waiting message is no longer true
+            self._toast.dismiss()
+        if running:
+            self._last_data_clock.start()
             self._restart_timer()
             self._start_stop_button.setText("Stop")
-        else:
-            self._alarm_timer.stop()
-            self._media_player.stop()
-            self._minimap_highlight_overlay.hide()
+            return
+        self._alarm_timer.stop()
+        self._media_player.stop()
+        self._minimap_highlight_overlay.hide()
+        if state is TrainerState.IDLE:
             self._start_stop_button.setText("Start")
+        elif previous is not TrainerState.WAITING_FOR_TRACKER:
+            self._waitForTracker()
+
+    def _waitForTracker(self) -> None:
+        if not self._launch_request_clock.isValid() or self._launch_request_clock.hasExpired(
+            TRACKER_START_TIMEOUT_MS
+        ):
+            self._reconnectTracker()
+            self._tracker.attempt_starting_the_beam_eye_tracker()
+            self._launch_request_clock.start()
+        self._tracker_start_timeout.start(TRACKER_START_TIMEOUT_MS)
+        self._tracker_wait_ticker.start()
+        self._showWaitProgress()
+        self._toast.showMessage(
+            "Eye tracker not available: starting the Beam app. The trainer starts once it connects.",
+            self._start_stop_button,
+        )
+
+    def _reconnectTracker(self) -> None:
+        """
+        Replaces the connection to Beam. A connection made while Beam ran keeps Beam looking alive after it
+        quits, and then the SDK never starts it again, not even from another connection of this process
+        """
+        # The old connection must be destroyed first: a connection made while it exists sees Beam alive too
+        del self._tracker
+        try:
+            self._tracker = self._create_tracker()
+        except RuntimeError as error:
+            exit_with_error("Could not reconnect to the Beam eye tracker client:\n{}".format(error))
+        self._last_tracking_update = beam_eye_tracker.NULL_DATA_TIMESTAMP()
+
+    def _onTrackerStartTimeout(self) -> None:
+        self._setState(TrainerState.IDLE)
+        self._showTrackerAlert(
+            "The eye tracker did not start within {} seconds, so the trainer did not start.\n\n"
+            "Check that the Beam Eye Tracker app is tracking, then press Start again.".format(
+                TRACKER_START_TIMEOUT_MS // 1000
+            )
+        )
+
+    def _showWaitProgress(self) -> None:
+        # Rounded to the nearest second, since the ticks of a coarse timer can come slightly early or late
+        seconds_left = round(self._tracker_start_timeout.remainingTime() / 1000)
+        self._start_stop_button.setText("Cancel (waiting for the eye tracker, {} s)".format(seconds_left))
+
+    def _onTrackerUnresponsive(self, reason: str) -> None:
+        self._setState(TrainerState.IDLE)
+        self._showTrackerAlert(
+            "The eye tracker stopped responding, so the trainer stopped.\n\n{}\n\n"
+            "Check the Beam Eye Tracker app, then press Start again.".format(reason)
+        )
+
+    def _showTrackerAlert(self, text: str) -> None:
+        """
+        Shows the alert, with the system warning sound that Qt plays each time a warning box is shown
+        """
+        self._tracker_alert.setText(text)
+        # Hidden first, so that showing it again plays the sound again
+        self._tracker_alert.hide()
+        self._tracker_alert.show()
+
+    def _isTrackerAvailable(self) -> bool:
+        return self._reception_status == beam_eye_tracker.TrackingDataReceptionStatus.RECEIVING_TRACKING_DATA
+
+    def _setReceptionStatus(self, status: beam_eye_tracker.TrackingDataReceptionStatus) -> None:
+        if status == self._reception_status:
+            return
+        self._reception_status = status
+        if self._isTrackerAvailable():
+            self._connected_label.setText("Connected to eye tracker...")
+        elif status == beam_eye_tracker.TrackingDataReceptionStatus.ATTEMPTING_TRACKING_AUTO_START:
+            self._connected_label.setText("Starting the eye tracker...")
+        else:
+            self._connected_label.setText("Disconnected from eye tracker...")
 
     def _onGazeToleranceChanged(self, value: float) -> None:
         self._minimap_setup_overlay.setGazeTolerance(value)
@@ -321,11 +475,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._audio_output.setDevice(device)
         self._valid_sound.setAudioDevice(device)
 
+    def _onAlarmTimeoutChanged(self, seconds: float) -> None:
+        # The countdown in progress restarts with the new timeout, rather than keeping the old one
+        if self._alarm_timer.isActive():
+            self._alarm_timer.start(seconds * 1000)
+
+    def _onVisualAlarmToggled(self, checked: bool) -> None:
+        if not checked:
+            self._minimap_highlight_overlay.hide()
+
     def _restart_timer(self) -> None:
         """
         Restarts the time the user has left to look at the minimap
         """
-        if self._running:
+        if self._state is TrainerState.RUNNING:
             self._alarm_timer.start(self._alarm_time_input.value() * 1000)
             self._media_player.stop()
             self._minimap_highlight_overlay.hide()
@@ -334,7 +497,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         Rewards a glance at the minimap, unless the last reward is more recent than the cooldown
         """
-        if not (self._running and self._valid_sound_check.isChecked()):
+        if not (self._state is TrainerState.RUNNING and self._valid_sound_check.isChecked()):
             return
         cooldown_ms = self._valid_sound_cooldown_input.value() * 1000
         if self._valid_sound_clock.isValid() and self._valid_sound_clock.elapsed() < cooldown_ms:
@@ -378,7 +541,7 @@ if __name__ == "__main__":
     except RuntimeError as error:
         exit_with_error("Could not start the Beam eye tracker client:\n{}".format(error))
     settings, problems = load_settings(SETTINGS_PATH)
-    window = MainWindow(settings, SETTINGS_PATH, tracker)
+    window = MainWindow(settings, SETTINGS_PATH, tracker, create_tracker)
     window.show()
     if problems:
         # Rewriting the file now keeps the same problems from being reported at every launch

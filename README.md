@@ -26,16 +26,18 @@ Assuming you are using Eyeware Beam as an eye tracker (see previous section), th
 1.  Download the latest Release here: https://github.com/kenneth-ew/MOBA-Minimap-Awareness-Trainer/releases
 2.  Unzip and run _minimap_trainer.exe_
 3.  If the eye tracker is running and API accessible (see previous section), then the user interface should display "Connected to eye tracker..."
+    If it is not, clicking _Start_ launches the Beam Eye Tracker app and starts the trainer as soon as it connects. Beam takes about 30 seconds to start tracking; the trainer gives up after 2 minutes
 4.  Click on _Set minimap location_ allowing you to indicate where the minimap is in your game by a click-move-and-release action. Press Esc when ready.
 ![image](https://user-images.githubusercontent.com/35032606/173069164-1acd2d4a-e1d2-4a6f-9091-3b2f764cc3fd.png)
 5.  Configure your alarm/trainer settings:
     1. Set the "Alarm timeout (seconds)", which is the time you will be allowed not to look at the minimap, before an alarm is triggered. Everytime you look at the minimap, the time count is reset and no alarm is triggered. So keep looking at the minimap once in a while!
-    2. The volume is the volume of the alarm and of the valid sound. You can also check/uncheck if you want a visual indicator (a flashing red square on the minimap location)
-    3. Check "Valid sound on minimap glance" to hear a short sound each time you look at the minimap. The "Valid sound cooldown (seconds)" is the shortest time between two valid sounds, so quick glances back and forth do not flood you with sounds
+    2. The volume is the volume of the alarm and of the valid sound. You can also check/uncheck "Visual alarm" if you want a visual indicator (a flashing red square on the minimap location)
+    3. Check "Play valid sound on glance" to hear a short sound each time you look at the minimap. The "Valid sound cooldown (seconds)" is the shortest time between two valid sounds, so quick glances back and forth do not flood you with sounds
+    4. These settings can be changed while the trainer runs. Only the minimap location waits until you stop it
 
 ![image](https://user-images.githubusercontent.com/35032606/173070003-d13b0154-f393-4d19-9d38-bb264fbe481e.png)
 
-6.  Click on Start
+6.  Click on Start. If the eye tracker stops responding while the trainer runs, the trainer stops and warns you with a sound and a message
 
 # How to develop and set it up? ###
 
