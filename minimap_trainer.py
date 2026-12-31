@@ -16,6 +16,7 @@ from settings import (
     ALARM_TIMEOUT_SECONDS_RANGE,
     GAME_START_DELAY_SECONDS_RANGE,
     GAZE_TOLERANCE_PERCENT_RANGE,
+    MIN_GLANCE_SECONDS_RANGE,
     VALID_SOUND_COOLDOWN_SECONDS_RANGE,
     VOLUME_PERCENT_RANGE,
     Settings,
@@ -63,6 +64,7 @@ class MainWindow(QtWidgets.QMainWindow):
     _capture_minimap_button: QtWidgets.QPushButton
     _start_stop_button: QtWidgets.QPushButton
     _alarm_time_input: QtWidgets.QDoubleSpinBox
+    _min_glance_input: QtWidgets.QDoubleSpinBox
     _minimap_tolerance_spinbox: QtWidgets.QDoubleSpinBox
     _minimap_setup_overlay: MinimapSetupOverlay
     _minimap_highlight_overlay: MinimapHighlightOverlay
@@ -81,6 +83,8 @@ class MainWindow(QtWidgets.QMainWindow):
     _game_start_delay_input: QtWidgets.QSpinBox
     # Alarm and audio feedback
     _alarm_timer: QtCore.QTimer
+    # The alarm came due during a glance still too short to count: it goes off if the glance ends too early
+    _alarm_pending: bool = False
     _media_player: QtMultimedia.QMediaPlayer
     _audio_output: QtMultimedia.QAudioOutput
     # A short WAV sound effect starts with less delay than a media player
@@ -92,6 +96,9 @@ class MainWindow(QtWidgets.QMainWindow):
     _tracker_polling: QtCore.QTimer
     _last_tracking_update: beam_eye_tracker.Timestamp
     _gaze_on_minimap: bool = False
+    # Time since the gaze reached the minimap, and whether that was long enough to count as a glance
+    _glance_clock: QtCore.QElapsedTimer
+    _glance_counted: bool = False
     # None until the first poll, so that the first status is always shown
     _reception_status: Optional[beam_eye_tracker.TrackingDataReceptionStatus] = None
     # Time since the tracker last sent data, to notice when it stops responding
@@ -187,6 +194,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._alarm_time_input.setValue(settings.alarm_timeout_seconds)
         self._alarm_time_input.valueChanged.connect(self._onAlarmTimeoutChanged)
 
+        self._min_glance_input = QtWidgets.QDoubleSpinBox(time_box)
+        self._min_glance_input.setRange(*MIN_GLANCE_SECONDS_RANGE)
+        self._min_glance_input.setSingleStep(0.05)
+        self._min_glance_input.setValue(settings.min_glance_seconds)
+        self._min_glance_input.setToolTip(
+            "Shorter glances do not count: they neither stop the alarm nor restart its countdown"
+        )
+
         self._show_alarm_overlay_check = QtWidgets.QCheckBox("Visual alarm", time_box)
         self._show_alarm_overlay_check.setChecked(settings.visual_alarm_enabled)
         self._show_alarm_overlay_check.toggled.connect(self._onVisualAlarmToggled)
@@ -214,16 +229,18 @@ class MainWindow(QtWidgets.QMainWindow):
         time_layout: QtWidgets.QGridLayout = QtWidgets.QGridLayout()
         time_layout.addWidget(QtWidgets.QLabel("Alarm timeout (seconds) ", time_box), 0, 0)
         time_layout.addWidget(self._alarm_time_input, 0, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Volume", time_box), 1, 0)
-        time_layout.addWidget(self._volume_slider, 1, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Audio output", time_box), 2, 0)
-        time_layout.addWidget(self._audio_output_selector, 2, 1)
-        time_layout.addWidget(self._show_alarm_overlay_check, 3, 0)
-        time_layout.addWidget(self._valid_sound_check, 3, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Valid sound cooldown (seconds)", time_box), 4, 0)
-        time_layout.addWidget(self._valid_sound_cooldown_input, 4, 1)
-        time_layout.addWidget(QtWidgets.QLabel("Game start delay (seconds)", time_box), 5, 0)
-        time_layout.addWidget(self._game_start_delay_input, 5, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Minimum glance duration (seconds)", time_box), 1, 0)
+        time_layout.addWidget(self._min_glance_input, 1, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Volume", time_box), 2, 0)
+        time_layout.addWidget(self._volume_slider, 2, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Audio output", time_box), 3, 0)
+        time_layout.addWidget(self._audio_output_selector, 3, 1)
+        time_layout.addWidget(self._show_alarm_overlay_check, 4, 0)
+        time_layout.addWidget(self._valid_sound_check, 4, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Valid sound cooldown (seconds)", time_box), 5, 0)
+        time_layout.addWidget(self._valid_sound_cooldown_input, 5, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Game start delay (seconds)", time_box), 6, 0)
+        time_layout.addWidget(self._game_start_delay_input, 6, 1)
         time_box.setLayout(time_layout)
 
         main_layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
@@ -289,6 +306,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._tracker_polling = QtCore.QTimer(self)
         self._tracker_polling.timeout.connect(self._updateTrackingData)
         self._tracker_polling.start(33)
+        self._glance_clock = QtCore.QElapsedTimer()
         self._last_data_clock = QtCore.QElapsedTimer()
         self._launch_request_clock = QtCore.QElapsedTimer()
         self._tracker_start_timeout = QtCore.QTimer(self)
@@ -319,6 +337,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda value: self._updateSettings(gaze_tolerance_percent=value)
         )
         self._alarm_time_input.valueChanged.connect(lambda value: self._updateSettings(alarm_timeout_seconds=value))
+        self._min_glance_input.valueChanged.connect(lambda value: self._updateSettings(min_glance_seconds=value))
         self._volume_slider.valueChanged.connect(lambda value: self._updateSettings(volume_percent=value))
         self._audio_output_selector.deviceSelected.connect(
             lambda device: self._updateSettings(audio_output=device.description())
@@ -415,14 +434,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     # Converted to Qt's coordinates, which differ when the display scaling is not 100%
                     gaze_point = native_to_logical(screen_gaze.point_of_regard.x, screen_gaze.point_of_regard.y)
                     minimap_region = self._minimap_setup_overlay.getMinimapRegionWithGazeTolerance()
-                    gaze_on_minimap = gaze_point is not None and minimap_region.contains(
-                        self._minimap_setup_overlay.mapFromGlobal(gaze_point)
+                    self._updateGlance(
+                        gaze_point is not None
+                        and minimap_region.contains(self._minimap_setup_overlay.mapFromGlobal(gaze_point))
                     )
-                    if gaze_on_minimap:
-                        self._restart_timer()
-                        if not self._gaze_on_minimap:
-                            self._onGlance()
-                    self._gaze_on_minimap = gaze_on_minimap
                 return
         elif self._state is TrainerState.RUNNING:
             self._onTrackerUnresponsive("The Beam Eye Tracker app is no longer connected.")
@@ -431,6 +446,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self._restart_timer()
         # The next glance at the minimap after tracking resumes counts as a new one
         self._gaze_on_minimap = False
+
+    def _updateGlance(self, gaze_on_minimap: bool) -> None:
+        """
+        Follows a glance at the minimap, which counts once it has lasted the minimum duration
+        """
+        if gaze_on_minimap:
+            if not self._gaze_on_minimap:
+                self._glance_clock.start()
+                self._glance_counted = False
+            if not self._glance_counted and self._glance_clock.elapsed() >= self._min_glance_input.value() * 1000:
+                self._glance_counted = True
+                self._onGlance()
+            if self._glance_counted:
+                self._restart_timer()
+        elif self._alarm_pending:
+            self._triggerAlarm()
+        self._gaze_on_minimap = gaze_on_minimap
 
     def _onMinimapSetupOverlayClicked(self) -> None:
         """
@@ -485,6 +517,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start_stop_button.setText("Stop")
             return
         self._alarm_timer.stop()
+        self._alarm_pending = False
         self._media_player.stop()
         self._minimap_highlight_overlay.hide()
         if state is TrainerState.IDLE:
@@ -615,6 +648,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         if self._state is TrainerState.RUNNING:
             self._alarm_timer.start(self._alarm_time_input.value() * 1000)
+            self._alarm_pending = False
             self._media_player.stop()
             self._minimap_highlight_overlay.hide()
 
@@ -633,7 +667,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _onGlance(self) -> None:
         """
-        Called when the gaze reaches the minimap
+        Called when a glance at the minimap has lasted long enough to count
         """
         if self._state is TrainerState.RUNNING:
             self._session_recorder.record(VALID)
@@ -700,8 +734,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _onAlarmTriggered(self) -> None:
         """
-        Called when the alarm goes off, i.e, when the player hasn't seen the minimap for longer than the timer
+        Called when the player hasn't seen the minimap for longer than the timer
         """
+        if self._gaze_on_minimap:
+            # The glance in progress may still become valid, so the alarm waits for its outcome
+            self._alarm_pending = True
+        else:
+            self._triggerAlarm()
+
+    def _triggerAlarm(self) -> None:
+        self._alarm_pending = False
         self._session_recorder.record(MISSED)
         self._updateSessionLabel()
         if self._show_alarm_overlay_check.isChecked():

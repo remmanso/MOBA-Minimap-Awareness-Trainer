@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 # Ranges accepted for each setting, shared with the user interface
 MINIMAP_SIZE_RATIO_RANGE: Tuple[float, float] = (0.01, 1.0)
 ALARM_TIMEOUT_SECONDS_RANGE: Tuple[float, float] = (0.5, 60.0)
+MIN_GLANCE_SECONDS_RANGE: Tuple[float, float] = (0.0, 5.0)
 VALID_SOUND_COOLDOWN_SECONDS_RANGE: Tuple[float, float] = (0.0, 60.0)
 GAME_START_DELAY_SECONDS_RANGE: Tuple[int, int] = (0, 600)
 GAZE_TOLERANCE_PERCENT_RANGE: Tuple[float, float] = (0.0, 100.0)
@@ -28,8 +29,11 @@ class Settings(NamedTuple):
     minimap_size_as_screen_width_ratio: float = 0.15
     minimap_region: Optional[Region] = None
     alarm_timeout_seconds: float = 5.0
+    # Shorter glances do not count. The default is an estimate, see the README: about two
+    # fixations of a visual search (180 to 275 ms each)
+    min_glance_seconds: float = 0.5
     visual_alarm_enabled: bool = True
-    # Sound played when the gaze reaches the minimap, at most once per cooldown
+    # Sound played when a glance at the minimap becomes valid, at most once per cooldown
     valid_sound_enabled: bool = True
     valid_sound_cooldown_seconds: float = 1.5
     # Time between the launch of the game and the start of the tracking, to skip the loading screen
@@ -86,6 +90,7 @@ _PARSERS: Dict[str, Callable[[Any], Any]] = {
     "minimap_size_as_screen_width_ratio": _number(MINIMAP_SIZE_RATIO_RANGE),
     "minimap_region": _region,
     "alarm_timeout_seconds": _number(ALARM_TIMEOUT_SECONDS_RANGE),
+    "min_glance_seconds": _number(MIN_GLANCE_SECONDS_RANGE),
     "visual_alarm_enabled": _boolean,
     "valid_sound_enabled": _boolean,
     "valid_sound_cooldown_seconds": _number(VALID_SOUND_COOLDOWN_SECONDS_RANGE),
