@@ -33,7 +33,8 @@ Assuming you are using Eyeware Beam as an eye tracker (see previous section), th
     1. Set the "Alarm timeout (seconds)", which is the time you will be allowed not to look at the minimap, before an alarm is triggered. Everytime you look at the minimap, the time count is reset and no alarm is triggered. So keep looking at the minimap once in a while!
     2. The volume is the volume of the alarm and of the valid sound. You can also check/uncheck "Visual alarm" if you want a visual indicator (a flashing red square on the minimap location)
     3. Check "Play valid sound on glance" to hear a short sound each time you look at the minimap. The "Valid sound cooldown (seconds)" is the shortest time between two valid sounds, so quick glances back and forth do not flood you with sounds
-    4. These settings can be changed while the trainer runs. Only the minimap location waits until you stop it
+    4. The "Game start delay (seconds)" is the time between the launch of the game and the start of the tracking, so that the loading screen triggers no alarm and does not count in the report. The Start button shows the time left
+    5. These settings can be changed while the trainer runs. Only the minimap location waits until you stop it
 
 ![image](https://user-images.githubusercontent.com/35032606/173070003-d13b0154-f393-4d19-9d38-bb264fbe481e.png)
 
@@ -102,6 +103,7 @@ rewrites the file and lists what it repaired. Out of range numbers are clamped t
 | `visual_alarm_enabled` | Whether the minimap flashes red when the alarm goes off | `true` |
 | `valid_sound_enabled` | Whether a sound plays each time the gaze reaches the minimap | `true` |
 | `valid_sound_cooldown_seconds` | Shortest time between two valid sounds (0 to 60) | `1.5` |
+| `game_start_delay_seconds` | Time between the launch of the game and the start of the tracking, in whole seconds (0 to 600) | `60` |
 | `gaze_tolerance_percent` | Extra margin around the minimap, as a percentage of the screen width (0 to 100) | `10.0` |
 | `volume_percent` | Volume of the alarm and valid sounds (0 to 99) | `25` |
 | `audio_output` | Name of the audio device for the sounds, or `""` for the system default | `""` |

@@ -14,6 +14,7 @@ from report_window import ReportWindow, PERSONAL_BEST_MARK, comparison_color
 from sessions import METRICS, MISSED, VALID, Session, SessionRecorder, SessionStore, compare, open_session_store
 from settings import (
     ALARM_TIMEOUT_SECONDS_RANGE,
+    GAME_START_DELAY_SECONDS_RANGE,
     GAZE_TOLERANCE_PERCENT_RANGE,
     VALID_SOUND_COOLDOWN_SECONDS_RANGE,
     VOLUME_PERCENT_RANGE,
@@ -26,6 +27,7 @@ from settings import (
 from eyeware import beam_eye_tracker
 
 # Built-in libs
+import math
 import sys
 import os
 import sqlite3
@@ -51,6 +53,8 @@ class TrainerState(Enum):
     WAITING_FOR_TRACKER = "waiting for tracker"
     # Started, but paused while no tracked game runs
     WAITING_FOR_GAME = "waiting for game"
+    # Started and in a game, but paused until the delay for the loading screen is over
+    WAITING_FOR_GAME_START = "waiting for game start"
     RUNNING = "running"
 
 
@@ -74,6 +78,7 @@ class MainWindow(QtWidgets.QMainWindow):
     _show_alarm_overlay_check: QtWidgets.QCheckBox
     _valid_sound_check: QtWidgets.QCheckBox
     _valid_sound_cooldown_input: QtWidgets.QDoubleSpinBox
+    _game_start_delay_input: QtWidgets.QSpinBox
     # Alarm and audio feedback
     _alarm_timer: QtCore.QTimer
     _media_player: QtMultimedia.QMediaPlayer
@@ -97,6 +102,9 @@ class MainWindow(QtWidgets.QMainWindow):
     _tracker_wait_ticker: QtCore.QTimer
     # Games and their sessions
     _game_watcher: GameWatcher
+    # Time since the current game was detected
+    _game_clock: QtCore.QElapsedTimer
+    _game_start_delay_ticker: QtCore.QTimer
     _session_store: SessionStore
     _session_recorder: SessionRecorder
     # Every recorded session, oldest first, reloaded when a game ends
@@ -193,6 +201,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._valid_sound_cooldown_input.setEnabled(settings.valid_sound_enabled)
         self._valid_sound_check.toggled.connect(self._valid_sound_cooldown_input.setEnabled)
 
+        self._game_start_delay_input = QtWidgets.QSpinBox(time_box)
+        self._game_start_delay_input.setRange(*GAME_START_DELAY_SECONDS_RANGE)
+        # Typing "90" must not apply a delay of 9 seconds on the way
+        self._game_start_delay_input.setKeyboardTracking(False)
+        self._game_start_delay_input.setValue(settings.game_start_delay_seconds)
+        self._game_start_delay_input.setToolTip(
+            "Time between the launch of the game and the start of the tracking, to skip the loading screen"
+        )
+        self._game_start_delay_input.valueChanged.connect(self._updateGameStartDelay)
+
         time_layout: QtWidgets.QGridLayout = QtWidgets.QGridLayout()
         time_layout.addWidget(QtWidgets.QLabel("Alarm timeout (seconds) ", time_box), 0, 0)
         time_layout.addWidget(self._alarm_time_input, 0, 1)
@@ -204,6 +222,8 @@ class MainWindow(QtWidgets.QMainWindow):
         time_layout.addWidget(self._valid_sound_check, 3, 1)
         time_layout.addWidget(QtWidgets.QLabel("Valid sound cooldown (seconds)", time_box), 4, 0)
         time_layout.addWidget(self._valid_sound_cooldown_input, 4, 1)
+        time_layout.addWidget(QtWidgets.QLabel("Game start delay (seconds)", time_box), 5, 0)
+        time_layout.addWidget(self._game_start_delay_input, 5, 1)
         time_box.setLayout(time_layout)
 
         main_layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout()
@@ -310,6 +330,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._valid_sound_cooldown_input.valueChanged.connect(
             lambda value: self._updateSettings(valid_sound_cooldown_seconds=value)
         )
+        self._game_start_delay_input.valueChanged.connect(
+            lambda value: self._updateSettings(game_start_delay_seconds=value)
+        )
 
     def _init_sessions(self, session_store: SessionStore) -> None:
         """
@@ -327,6 +350,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._session_label_timer.setInterval(1000)
         self._session_label_timer.timeout.connect(self._updateSessionLabel)
         self._session_label_timer.start()
+        self._game_clock = QtCore.QElapsedTimer()
+        # Updates the countdown on the button, and starts the trainer when it is over
+        self._game_start_delay_ticker = QtCore.QTimer(self)
+        self._game_start_delay_ticker.setInterval(1000)
+        self._game_start_delay_ticker.timeout.connect(self._updateGameStartDelay)
         self._game_watcher = GameWatcher(TRACKED_GAMES, self)
         self._game_watcher.gameStarted.connect(self._onGameStarted)
         self._game_watcher.gameEnded.connect(self._onGameEnded)
@@ -419,7 +447,7 @@ class MainWindow(QtWidgets.QMainWindow):
         Starts the trainer, or launches the eye tracker first if it is not running; stops or cancels otherwise
         """
         if self._state is TrainerState.IDLE:
-            self._setState(self._activeState() if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER)
+            self._setState(self._startedState())
         else:
             self._setState(TrainerState.IDLE)
 
@@ -427,7 +455,15 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         The state of a started trainer with a connected eye tracker
         """
-        return TrainerState.RUNNING if self._game_watcher.runningGame() else TrainerState.WAITING_FOR_GAME
+        if not self._game_watcher.runningGame():
+            return TrainerState.WAITING_FOR_GAME
+        return TrainerState.WAITING_FOR_GAME_START if self._gameStartDelayLeft() > 0 else TrainerState.RUNNING
+
+    def _gameStartDelayLeft(self) -> float:
+        """
+        Seconds before the tracking may start in the current game, negative once the delay is over
+        """
+        return self._game_start_delay_input.value() - self._game_clock.elapsed() / 1000
 
     def _setState(self, state: TrainerState) -> None:
         previous = self._state
@@ -441,6 +477,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._tracker_wait_ticker.stop()
             # The waiting message is no longer true
             self._toast.dismiss()
+        if state is not TrainerState.WAITING_FOR_GAME_START:
+            self._game_start_delay_ticker.stop()
         if running:
             self._last_data_clock.start()
             self._restart_timer()
@@ -453,8 +491,31 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start_stop_button.setText("Start")
         elif state is TrainerState.WAITING_FOR_GAME:
             self._start_stop_button.setText("Stop (paused until {} runs)".format(self._gameName(TRACKED_GAMES[0])))
+        elif state is TrainerState.WAITING_FOR_GAME_START:
+            self._game_start_delay_ticker.start()
+            self._showGameStartDelay()
         elif previous is not TrainerState.WAITING_FOR_TRACKER:
             self._waitForTracker()
+
+    def _updateGameStartDelay(self) -> None:
+        """
+        Starts the trainer once the delay after the launch of the game is over
+        """
+        if self._state is not TrainerState.WAITING_FOR_GAME_START:
+            return
+        if self._gameStartDelayLeft() > 0:
+            self._showGameStartDelay()
+        else:
+            self._setState(self._startedState())
+
+    def _showGameStartDelay(self) -> None:
+        self._start_stop_button.setText("Stop (starts in {} s)".format(math.ceil(self._gameStartDelayLeft())))
+
+    def _startedState(self) -> TrainerState:
+        """
+        The state of a started trainer: Beam is launched first if it is not running
+        """
+        return self._activeState() if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER
 
     def _waitForTracker(self) -> None:
         if not self._launch_request_clock.isValid() or self._launch_request_clock.hasExpired(
@@ -580,16 +641,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._playValidSound()
 
     def _onGameStarted(self, game: str) -> None:
+        self._game_clock.start()
         self._session_recorder.game_started(game)
         if self._state is TrainerState.WAITING_FOR_GAME:
-            self._setState(TrainerState.RUNNING if self._isTrackerAvailable() else TrainerState.WAITING_FOR_TRACKER)
+            self._setState(self._startedState())
         self._updateSessionLabel()
 
     def _onGameEnded(self, game: str) -> None:
         session_id = self._session_recorder.game_ended()
         if session_id is not None:
             self._sessions = self._session_store.load_sessions()
-        if self._state is TrainerState.RUNNING:
+        if self._state in (TrainerState.RUNNING, TrainerState.WAITING_FOR_GAME_START):
             self._setState(TrainerState.WAITING_FOR_GAME)
         self._updateSessionLabel()
         if session_id is not None:

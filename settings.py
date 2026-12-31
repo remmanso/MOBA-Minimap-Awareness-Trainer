@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 MINIMAP_SIZE_RATIO_RANGE: Tuple[float, float] = (0.01, 1.0)
 ALARM_TIMEOUT_SECONDS_RANGE: Tuple[float, float] = (0.5, 60.0)
 VALID_SOUND_COOLDOWN_SECONDS_RANGE: Tuple[float, float] = (0.0, 60.0)
+GAME_START_DELAY_SECONDS_RANGE: Tuple[int, int] = (0, 600)
 GAZE_TOLERANCE_PERCENT_RANGE: Tuple[float, float] = (0.0, 100.0)
 VOLUME_PERCENT_RANGE: Tuple[int, int] = (0, 99)
 
@@ -31,6 +32,8 @@ class Settings(NamedTuple):
     # Sound played when the gaze reaches the minimap, at most once per cooldown
     valid_sound_enabled: bool = True
     valid_sound_cooldown_seconds: float = 1.5
+    # Time between the launch of the game and the start of the tracking, to skip the loading screen
+    game_start_delay_seconds: int = 60
     gaze_tolerance_percent: float = 10.0
     volume_percent: int = 25
     # Description of the audio output device. Empty means the system's default device
@@ -86,6 +89,7 @@ _PARSERS: Dict[str, Callable[[Any], Any]] = {
     "visual_alarm_enabled": _boolean,
     "valid_sound_enabled": _boolean,
     "valid_sound_cooldown_seconds": _number(VALID_SOUND_COOLDOWN_SECONDS_RANGE),
+    "game_start_delay_seconds": _number(GAME_START_DELAY_SECONDS_RANGE, integer=True),
     "gaze_tolerance_percent": _number(GAZE_TOLERANCE_PERCENT_RANGE),
     "volume_percent": _number(VOLUME_PERCENT_RANGE, integer=True),
     "audio_output": _text,
